@@ -75,7 +75,7 @@ files that cannot carry a header. To check locally, install the tool
 (`pipx install reuse`, or `pip install reuse`) and run `reuse lint` from
 the repository root. If it reports a file without copyright or licence
 information, add the header with
-`reuse annotate --copyright "<your name>" --license <SPDX id> <file>`
+`reuse annotate --license Apache-2.0 --copyright "Distronode Corporation" --exclude-year <file>`
 (the project licence is in `LICENSES/`), or cover the file in
 `REUSE.toml` instead.
 
