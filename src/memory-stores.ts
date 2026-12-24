@@ -69,16 +69,24 @@ export class MemoryCodeStore implements CodeStore {
   }
 }
 
+/** MemoryGrantStore looks for expired rows at most this often. */
+const GRANT_SWEEP_INTERVAL_MS = 60_000;
+
 export class MemoryGrantStore implements GrantStore {
+  // One record object per row, reached by id, by token hash and through its family.
   readonly #rows = new Map<string, GrantRecord>();
+  readonly #byTokenHash = new Map<string, GrantRecord>();
+  readonly #families = new Map<string, Set<GrantRecord>>();
+  #sweptAt = Number.NEGATIVE_INFINITY;
 
   async insert(grant: NewGrant): Promise<void> {
+    this.#sweep(grant.createdAt);
     this.#add(grant);
   }
 
   async findByTokenHash(tokenHash: string): Promise<GrantRecord | null> {
-    for (const row of this.#rows.values()) if (row.tokenHash === tokenHash) return structuredClone(row);
-    return null;
+    const row = this.#byTokenHash.get(tokenHash);
+    return row ? structuredClone(row) : null;
   }
 
   async rotate(id: string, now: Date, successor: NewGrant): Promise<RotateOutcome> {
@@ -86,7 +94,7 @@ export class MemoryGrantStore implements GrantStore {
     if (!row || row.revokedAt || this.#family(row.familyId).some((r) => r.revokedAt)) return "revoked";
     if (row.rotatedAt) return "taken";
     row.rotatedAt = new Date(now);
-    for (const r of this.#family(row.familyId)) if (r.expiresAt < now) this.#rows.delete(r.id);
+    this.#sweep(now);
     this.#add(successor);
     return "rotated";
   }
@@ -120,11 +128,38 @@ export class MemoryGrantStore implements GrantStore {
   }
 
   #add(grant: NewGrant): void {
-    this.#rows.set(grant.id, { ...structuredClone(grant), rotatedAt: null, revokedAt: null });
+    const replaced = this.#rows.get(grant.id);
+    if (replaced) this.#drop(replaced);
+    const row: GrantRecord = { ...structuredClone(grant), rotatedAt: null, revokedAt: null };
+    this.#rows.set(row.id, row);
+    this.#byTokenHash.set(row.tokenHash, row);
+    const family = this.#families.get(row.familyId);
+    if (family) family.add(row);
+    else this.#families.set(row.familyId, new Set([row]));
+  }
+
+  #drop(row: GrantRecord): void {
+    this.#rows.delete(row.id);
+    this.#byTokenHash.delete(row.tokenHash);
+    const family = this.#families.get(row.familyId)!;
+    family.delete(row);
+    if (family.size === 0) this.#families.delete(row.familyId);
+  }
+
+  /**
+   * Drop every expired row, whichever family it is in: a family that was
+   * revoked or abandoned is never rotated again, so nothing else would. At
+   * most once a minute, because one look reads every row.
+   */
+  #sweep(now: Date): void {
+    // The distance either way: a clock set back must not put the next look off.
+    if (Math.abs(now.getTime() - this.#sweptAt) < GRANT_SWEEP_INTERVAL_MS) return;
+    this.#sweptAt = now.getTime();
+    for (const row of this.#rows.values()) if (row.expiresAt < now) this.#drop(row);
   }
 
   #family(familyId: string): GrantRecord[] {
-    return [...this.#rows.values()].filter((r) => r.familyId === familyId);
+    return [...(this.#families.get(familyId) ?? [])];
   }
 
   #revoke(rows: GrantRecord[], now: Date): number {

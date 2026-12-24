@@ -9,6 +9,7 @@
  * (`defaultScopes`, `resourcePaths`) or is a security parameter (the
  * lifetimes, `maxFamilyLifetimeSeconds`, `refreshTokenReuse`; see SPEC.md).
  */
+import { isValidClientIdUrl } from "./client-metadata.ts";
 import type { HostResolver } from "./ssrf.ts";
 import type { KeyProvider } from "./keys.ts";
 import type { CodeStore, GrantContext, GrantStore } from "./stores.ts";
@@ -103,7 +104,12 @@ export interface FrontdeskConfig {
   authorizationEndpoint: string;
   /** The token endpoint, as a path under the issuer's origin or an absolute URL. */
   tokenEndpoint: string;
-  /** Hosts whose Client ID Metadata Documents are accepted, exact names. */
+  /**
+   * Hosts whose Client ID Metadata Documents are accepted: exact, bare host
+   * names in lower case (`client.example.com`), with no scheme, port, path,
+   * wildcard or trailing dot, and no IP literal. An internationalized name goes
+   * in its ASCII (`xn--`) form.
+   */
   clientIdHosts: readonly string[];
   /** Exact redirect URIs a client document may list (hosted callbacks). */
   redirectUris: readonly string[];
@@ -246,11 +252,24 @@ function checkIdentifier(name: string, raw: unknown): string {
 }
 
 function stringList(name: string, raw: unknown, allowEmpty: boolean): string[] {
-  if (!Array.isArray(raw) || !raw.every((entry) => typeof entry === "string" && entry !== "")) {
+  // The copy turns a hole, which every() would skip, into undefined.
+  if (!Array.isArray(raw) || ![...raw].every((entry) => typeof entry === "string" && entry !== "")) {
     fail(`${name} must be an array of non-empty strings`);
   }
   if (!allowEmpty && raw.length === 0) fail(`${name} must not be empty`);
   return [...(raw as string[])];
+}
+
+/** One label of a host name in its ASCII form, with the underscore some hosts use. */
+const HOST_LABEL = /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/;
+
+/**
+ * Is `raw` a host name exactly as the URL parser gives it for a client_id? An
+ * entry in any other form would match no client, and every one of them would be
+ * refused with nothing to say why.
+ */
+function isClientIdHost(raw: string): boolean {
+  return raw.split(".").every((label) => HOST_LABEL.test(label)) && isValidClientIdUrl(`https://${raw}/x`);
 }
 
 /**
@@ -309,6 +328,11 @@ export function resolveConfig(config: FrontdeskConfig): ResolvedConfig {
   if (!resourcePaths.every(isCanonicalPath)) fail("resourcePaths must be absolute paths, canonical, with no query or fragment");
 
   const clientIdHosts = stringList("clientIdHosts", config.clientIdHosts, false);
+  for (const host of clientIdHosts) {
+    if (!isClientIdHost(host)) {
+      fail(`clientIdHosts entry "${host}" must be a bare host name: lower case, no scheme, port, path, wildcard or trailing dot, not an IP literal, an internationalized name in its xn-- form`);
+    }
+  }
   const redirectUris = stringList("redirectUris", config.redirectUris, true);
   for (const uri of redirectUris) {
     const url = parseUrl("redirectUris entry", uri);
